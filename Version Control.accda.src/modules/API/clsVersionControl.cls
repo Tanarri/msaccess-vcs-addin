@@ -1184,7 +1184,10 @@ End Sub
 '           : Accepts any type string recognized by ResolveComponentType (singular,
 '           : plural, or alias forms). For core Access objects the name is required;
 '           : for single-file component types the name is ignored.
-'           : Returns JSON: {"success":true/false, "logPath":"...", "error":"..."}
+'           : Returns JSON: {"success":true/false, "logPath":"...", "sourceFile":"...", "error":"..."}
+'           : sourceFile is the full path of the source file written for the object (for a
+'           : single-file component type, that type's file); it is present only when that
+'           : file exists after the export.
 '           : Public method for external API access (e.g., via MCP tools).
 '---------------------------------------------------------------------------------------
 '
@@ -1201,6 +1204,7 @@ Public Function ExportObject(ByVal strObjectType As String, Optional ByVal strOb
     Dim dResult As Dictionary
     Dim blnBegun As Boolean
     Dim strError As String
+    Dim strSourceFile As String
 
     LogUnhandledErrors
     On Error GoTo ErrHandler
@@ -1268,6 +1272,7 @@ Public Function ExportObject(ByVal strObjectType As String, Optional ByVal strOb
 
             modExport.ExportSingleObject objItem, , _
                 blnNoIndex:=(Operation.Source = eosMCPTool) Or (Operation.Source = eosExternalAPI)
+            strSourceFile = GetClassFromObject(objItem).SourceFile
             Set objItem = Nothing
 
         Case Else
@@ -1332,6 +1337,7 @@ Public Function ExportObject(ByVal strObjectType As String, Optional ByVal strOb
                 For Each varKey In dItems.Keys
                     Set cItem = dItems(varKey)
                     cItem.Export
+                    strSourceFile = cItem.SourceFile
                 Next varKey
             Else
                 ' Multi-file type: find the named item
@@ -1348,6 +1354,7 @@ Public Function ExportObject(ByVal strObjectType As String, Optional ByVal strOb
                     Set cItem = dItems(varKey)
                     If StrComp(FSO.GetBaseName(CStr(varKey)), strObjectName, vbTextCompare) = 0 Then
                         cItem.Export
+                        strSourceFile = cItem.SourceFile
                         blnFound = True
                         Exit For
                     End If
@@ -1389,6 +1396,9 @@ ExportCleanUp:
             dResult.Add "error", "Export completed with errors. Check the log for details."
         End If
         dResult.Add "logPath", Log.SavedLogFilePath
+        If Len(strSourceFile) > 0 Then
+            If FSO.FileExists(strSourceFile) Then dResult.Add "sourceFile", strSourceFile
+        End If
     End If
 
     Operation.Finish
@@ -1986,7 +1996,8 @@ Public Function RunVBA(ByVal strCode As String) As String
     On Error GoTo ErrHandler
 
     Set dResult = New Dictionary
-    strModuleName = MCP_TEMP_MODULE_PREFIX & Format$(Timer * 100, "0")
+    ' Unique per call: a clock-based name collides when two calls land in one tick.
+    strModuleName = MCP_TEMP_MODULE_PREFIX & UniqueHashSuffix(MCP_TEMP_MODULE_PREFIX)
 
     ' Check permission
     If Not Options.McpAllowRunVBA Then
@@ -3058,6 +3069,21 @@ End Function
 
 
 '---------------------------------------------------------------------------------------
+' Procedure : HandleTestSkip
+' Author    : bclothier
+' Date      : 9/30/2026
+' Purpose   : Skip dispatcher called from modTestAssert.TestSkip via Application.Run.
+'           : Returns False when no run is active.
+'---------------------------------------------------------------------------------------
+'
+Public Function HandleTestSkip(ByVal strReason As String) As Boolean
+    If TestRunner.State <> etrsRunning Then Exit Function
+    HandleTestSkip = True
+    TestRunner.RecordSkip strReason
+End Function
+
+
+'---------------------------------------------------------------------------------------
 ' Procedure : RunTests
 ' Author    : Adam Waller
 ' Date      : 5/7/2026
@@ -3625,6 +3651,22 @@ Public Sub InstallTestAssertModule()
         .Add "    If Err.Number <> 0 Or Not blnHandled Then"
         .Add "        Err.Clear"
         .Add "        Debug.Assert condition"
+        .Add "    End If"
+        .Add "End Sub"
+        .Add vbNullString
+        .Add "'---------------------------------------------------------------------------------------"
+        .Add "' Procedure : TestSkip"
+        .Add "' Purpose   : Declare that the current test cannot run here, and why. The runner"
+        .Add "'           : reports it as SKIPPED with the reason; a skip does not fail the run."
+        .Add "'           : Exit the test straight after calling it."
+        .Add "'---------------------------------------------------------------------------------------"
+        .Add "Public Sub TestSkip(ByVal reason As String)"
+        .Add "    On Error Resume Next"
+        .Add "    Dim blnHandled As Boolean"
+        .Add "    blnHandled = Application.Run(ResolveAddInPath() & "".HandleTestSkip"", reason)"
+        .Add "    If Err.Number <> 0 Or Not blnHandled Then"
+        .Add "        Err.Clear"
+        .Add "        Debug.Print ""TestSkip: "" & reason"
         .Add "    End If"
         .Add "End Sub"
         .Add vbNullString

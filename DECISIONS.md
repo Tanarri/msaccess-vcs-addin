@@ -83,6 +83,48 @@ contradictory guidance.
 
 ---
 
+## 2026-12-01 — Table-level properties keep name order on import
+
+**Trigger**: After #691, the other ordering that name order reverses was the table-level one. Access always writes `SubdatasheetName` before `LinkChildFields` and `LinkMasterFields`, and `OrderByOn` before `OrderBy` (the corpus in the 2026-07-31 entry). Linked tables write `TableProperties` sorted by name, `ApplyTableProperties` applies them in dictionary order, and `ImportXML` follows the sorted file, so all three import paths create the dependent property first.
+
+**Measurement** (Access 16.0.20625, 64-bit, scratch database): two local tables and two tables linked to an Access back end carried the same `Filter`, `FilterOnLoad`, `LinkChildFields`, `LinkMasterFields`, `OrderBy`, `OrderByOn`, `OrderByOnLoad`, `SubdatasheetExpanded`, `SubdatasheetHeight` and `SubdatasheetName`. One of each pair was created in name order, the other with each controlling property first. Each table was saved from Design view, then opened and saved in Datasheet view. Every value survived in both orders, on local and linked tables alike.
+
+One run with `OrderByOnLoad` False lost `OrderByOn` on the Design view save and `OrderBy` on the Datasheet save, in both orders equally. Access does not apply a sort that is off on load, so it clears it; creation order plays no part.
+
+**Options explored**:
+
+- *Reorder table properties on import, as `GetFieldPropertyApplyOrder` does for fields.* Nothing was observed that it would fix.
+- *Leave table properties in name order.* Chosen.
+
+**Decision**: Table-level properties stay in name order on every import path.
+
+**What this rules out**: Adding a table-property reorder without a measurement that shows a value lost to creation order. Revisit if one does, or if a table-level property with its own designer behaviour comes up.
+
+**Relevant files**: `modTableDefBuilder.bas` (`ApplyTableProperties`), `clsDbTableDef.cls` (`ImportLinkedTable`).
+
+---
+
+## 2026-12-01 — Query column lookups keep their creation order
+
+**Trigger**: The 2026-11-25 fix for #691 left query column lookups untested. A query's `.json` lists column properties by name, and `EmitColumnBlock` writes them to `LoadFromText` in that order, so `BoundColumn`, `ColumnCount` and `ColumnWidths` are created before `DisplayControl`, the order that resets them on a table.
+
+**Measurement** (Access 16.0.20625, 64-bit, scratch database): a query with that order, built directly through DAO and again through export and `vcs_import_object`, kept every lookup value after a Design view save, after a round trip through SQL view, and after hand edits on the column's Lookup tab. The update time in `MSysObjects` confirmed each save. A table with the same order, saved the same way in the same session, lost `ColumnCount` and `ColumnWidths`.
+
+On tables, each property in `IsLookupDependentProperty` except `AllowMultipleValues` was created before `DisplayControl` in one table and after it in another. Every one was reset or removed in the first and kept in the second. `LimitToList` shows it only when the first column is visible: with a zero-width first column, Access sets `LimitToList` to True whatever the order.
+
+**Options explored**:
+
+- *Apply `GetFieldPropertyApplyOrder` in `EmitColumnBlock`.* Harmless, but it guards against nothing that was observed.
+- *Leave the query path as it is.* Chosen.
+
+**Decision**: Query column properties stay in name order on import.
+
+**What this rules out**: Adding the reorder to the query path without a measurement that shows a query losing a value. Revisit if one does.
+
+**Relevant files**: `clsQueryComposer.cls` (`EmitColumnBlock`), `modDatabase.bas` (`IsLookupDependentProperty` header).
+
+---
+
 ## 2026-11-30 — Fast Save exports any object whose source file is missing (#826)
 
 **Trigger**: With Fast Save on, an object deleted from the database, exported
@@ -488,6 +530,30 @@ still raises error 450 in a dialog.
 **Relevant files**: `modules/API/clsVersionControl.cls` (`BuildHeadless`,
 `RunHeadlessBuild`), `modules/Core/modBuild.bas` (`GetBuildOutputPathError`),
 `modules/Tests/Core/modTestHeadlessBuild.bas`, `Wiki/Continuous-Integration.md`.
+
+---
+
+## 2026-11-25 — Create DisplayControl before the other lookup properties on every import
+
+**Trigger**: #691. After a build, combo-box lookup fields showed Column Count 1 and no Column Widths in Design view, and typing the values back did not survive closing and reopening the table. The 2026-07-31 measurement had read the values back after writing them, which passes even for a table that goes on to fail.
+
+**Measurement** (Access 16.0.20625.20108, 64-bit), judged by opening the table in Design view and saving, then reading the stored values: all 720 creation orders of `DisplayControl`, `RowSourceType`, `RowSource`, `BoundColumn`, `ColumnCount` and `ColumnWidths` on a local table, and a sample on an ODBC link. A lookup property created before `DisplayControl` is reset to its default when the designer loads the field; the stored value only changes when that copy is saved. `ImportXML` creates properties in file order, so the same file with only `DisplayControl` moved keeps its values.
+
+**Options explored**:
+
+- *Change the exported order* (sort by name but `DisplayControl` first). Needs an export format gate, churns source files, and does nothing for files already exported, so import would still need the fix.
+- *Delete and recreate the lookup properties after import.* Works, but touches the table a second time and needs its own error handling for inherited and complex-field properties.
+- *Reorder as the properties are created.* Chosen.
+
+**Decision**: Export is unchanged. `GetFieldPropertyApplyOrder` (linked tables and the DAO builder) and `GetLookupOrderedTableDefXmlFile` (`ImportXML`) move `DisplayControl` ahead of the first lookup property that would precede it. Source already in a working order is applied unchanged.
+
+**What this rules out**: Judging a lookup property by reading it back straight after writing it. Applying field properties in dictionary or file order on any new import path.
+
+**Not covered**: Tables already built stay as they are, and a merge skips a local table whose export matches its source, so they need a full build. A linked Access table inherits the back end's property order. Query column lookups use a different path and were not tested.
+
+> **⚠ Partially superseded** (2026-12-01): Query column lookups have since been measured and are not affected; every name in `IsLookupDependentProperty` except `AllowMultipleValues` has been measured on tables. See "Query column lookups keep their creation order" above.
+
+**Relevant files**: `modDatabase.bas`, `clsDbTableDef.cls`, `modTableDefBuilder.bas`, `clsSourceParser.cls` (comment), `modTestTableDef.bas`.
 
 ---
 
@@ -4812,6 +4878,8 @@ Both commands are issued from out of process, which is where VBE and project-sav
 ---
 
 ## 2026-07-31 — Property application order is not load-bearing; keep the sort alphabetical
+
+> **⚠ Superseded** (2026-11-25): Creation order is load-bearing for the lookup properties; the loss appears when the table designer loads the field, which reading the values back does not do. The export sort stays alphabetical. See "Create DisplayControl before the other lookup properties on every import" above.
 
 **Trigger**: The canonical sort in the entry below orders property nodes alphabetically. That is the same ordering issue #691 blames for losing combo-box lookup properties on rebuild: alphabetically `BoundColumn`, `ColumnCount`, `ColumnHeads` and `ColumnWidths` all precede `DisplayControl`, `RowSourceType` and `RowSource`, and the theory was that Access re-derives lookup metadata when those three are set, resetting `ColumnCount` to 1 and discarding `ColumnWidths`. Since the sort sits behind an export format gate, it was worth proving before shipping.
 
